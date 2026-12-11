@@ -245,31 +245,50 @@ export async function runExplain(ctx, scope) {
   const estPerBatch = p.batches.length ? p.estCost / p.batches.length : 0;
   const ask = asker(ctx, st, log);
 
+  // Пачка функций одного файла. Если ответ не разобрать или в нём не хватает функций —
+  // повтор, потом пачка делится пополам (до двух раз), чтобы одна неудачная функция не тянула остальные.
   async function doBatch(file, ids, depth = 0) {
     const items = ids.map((id) => itemById[id]);
     const purpose = view.files.find((f) => f.path === file)?.purpose || '';
     const user = batchPrompt(view, file, items, getCode(file) || '', callers, callees, purpose);
     const maxTokens = maxTokensFor(items.length);
-    let r = await ask(user, maxTokens, `${file}: ${items.length}`);
-    let ans;
-    try { ans = extractJson(r.text); } catch {
-      if (r.truncated && items.length > 1 && depth < 2) {
-        log('Ответ обрезан — делю пачку пополам.');
-        const h = Math.ceil(ids.length / 2);
-        await doBatch(file, ids.slice(0, h), depth + 1);
-        await doBatch(file, ids.slice(h), depth + 1);
-        return;
+    const split = async (why) => {
+      log(`${file}: ${why} — делю пачку пополам.`);
+      const h = Math.ceil(ids.length / 2);
+      for (const part of [ids.slice(0, h), ids.slice(h)]) {
+        // неудача одной половины не должна остановить вторую
+        try { await doBatch(file, part, depth + 1); } catch (e) {
+          if (e instanceof LlmError && !e.retryable) throw e; // ключ, лимит, нет модели — дальше нет смысла
+          st.errors += part.length;
+          log(`${file}: не получилось для ${part.map((id) => itemById[id].name).join(', ')} (${e.message}).`);
+        }
       }
-      r = await ask(`${user}\n\nВажно: ответ должен быть только JSON, без какого-либо текста вокруг.`, maxTokens, `${file}: повтор`);
-      ans = extractJson(r.text);
+    };
+    const parse = (t) => { try { return extractJson(t); } catch { return null; } };
+    let r = await ask(user, maxTokens, `${file}: ${items.length}`);
+    let ans = parse(r.text);
+    if (!ans) {
+      if (r.truncated && items.length > 1 && depth < 3) return split('ответ обрезан');
+      r = await ask(`${user}\n\nВажно: ответ — только JSON, без текста вокруг. Кавычки внутри текста экранируй обратной косой чертой: \\". Переносы строк внутри текста — как \\n.`, maxTokens, `${file}: повтор`);
+      ans = parse(r.text);
+    }
+    if (!ans) {
+      if (items.length > 1 && depth < 3) return split('модель дважды вернула испорченный ответ');
+      throw new Error('модель дважды вернула испорченный JSON');
     }
     const matched = applyAnswer(session, file, items, ans, provider.model);
     session.save();
     st.done += matched;
-    if (matched < items.length) {
-      st.errors += items.length - matched;
-      log(`${file}: модель не вернула пояснения для ${items.length - matched} из ${items.length}.`);
+    if (matched === items.length) return;
+    const now = session.explMap();
+    const missing = ids.filter((id) => now[id]?.hash !== itemById[id].hash);
+    if (depth < 3 && missing.length) {
+      if (!matched && items.length > 1) return split('в ответе нет ни одного пояснения');
+      log(`${file}: модель пропустила ${missing.length} из ${items.length}${r.truncated ? ' (ответ обрезан)' : ''} — спрашиваю ещё раз про них.`);
+      return doBatch(file, missing, depth + 1);
     }
+    st.errors += missing.length;
+    log(`${file}: модель не вернула пояснения для ${missing.map((id) => itemById[id].name).join(', ')}.`);
   }
 
   log(`План: ${p.count} функций, ${p.batches.length} запросов${p.overview ? ' + обзор проекта' : ''}.`);

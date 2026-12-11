@@ -1,3 +1,4 @@
+import { jsonrepair } from 'jsonrepair';
 // Вызов языковой модели. Два формата API:
 // - anthropic — родной API Claude;
 // - openai — «OpenAI-совместимый»: OpenAI и многие другие провайдеры,
@@ -99,11 +100,56 @@ export function costOf(provider, inTok, outTok) {
 }
 
 /** Достаёт JSON-объект из ответа модели (модели любят обрамлять его текстом). */
+/**
+ * JSON из ответа модели. Модели иногда ошибаются в JSON: кавычки внутри текста без «\\»
+ * (пример кода send("hi")), перенос строки внутри строки, пропущенная запятая, ответ
+ * обрезан на середине. Сначала читаем как есть, потом чиним.
+ */
 export function extractJson(text) {
-  const s = String(text || '').replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '');
-  const a = s.indexOf('{'), b = s.lastIndexOf('}');
-  if (a < 0 || b <= a) throw new Error('В ответе нет JSON');
-  return JSON.parse(s.slice(a, b + 1));
+  const s = String(text || '').replace(/^\s*```(?:json)?\s*/i, '').replace(/```\s*$/, '');
+  const a = s.indexOf('{');
+  if (a < 0) throw new Error('В ответе модели нет JSON.');
+  const b = s.lastIndexOf('}');
+  const body = b > a ? s.slice(a, b + 1) : s.slice(a);
+  try { return JSON.parse(body); } catch { /* чиним ниже */ }
+  for (const attempt of [() => escapeInnerQuotes(body), () => body, () => escapeInnerQuotes(s.slice(a))]) {
+    try { const v = JSON.parse(jsonrepair(attempt())); if (v && typeof v === 'object') return v; } catch { /* следующий способ */ }
+  }
+  throw new Error('Модель вернула испорченный JSON, починить не получилось.');
+}
+
+/**
+ * Кавычки внутри строк, которые модель забыла экранировать. Кавычка закрывает строку,
+ * только если после неё (через пробелы) идёт , : } ] или конец текста; иначе это кавычка из текста.
+ */
+export function escapeInnerQuotes(src) {
+  let out = '';
+  let inStr = false;
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (!inStr) { out += c; if (c === '"') inStr = true; continue; }
+    if (c === '\\') { out += c + (src[i + 1] ?? ''); i += 1; continue; }
+    if (c === '"') {
+      let j = i + 1;
+      while (j < src.length && /\s/.test(src[j])) j += 1;
+      const next = src[j];
+      // после закрывающей кавычки ключа идёт «:», значения — «,» «}» «]»; перенос строки и новая «"» — пропущенная запятая
+      let closes = next === undefined || next === ':' || next === '}' || next === ']' || (next === '"' && /\n/.test(src.slice(i + 1, j)));
+      if (next === ',') {
+        // после запятой должен начинаться следующий ключ или значение, а не продолжение текста («"a,b", на выход»)
+        let k = j + 1;
+        while (k < src.length && /\s/.test(src[k])) k += 1;
+        closes = k >= src.length || /["{[\-0-9]|true|false|null/.test(src.slice(k, k + 5).replace(/^(["{[\-0-9]).*/, '$1'));
+      }
+      if (closes) { out += c; inStr = false; } else out += '\\"';
+      continue;
+    }
+    if (c === '\n') { out += '\\n'; continue; }
+    if (c === '\r') continue;
+    if (c === '\t') { out += '\\t'; continue; }
+    out += c;
+  }
+  return out;
 }
 
 // ---- Пакетный режим (Batch API): те же запросы, но ответ не сразу, а в течение

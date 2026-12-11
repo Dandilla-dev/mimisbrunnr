@@ -76,7 +76,17 @@ function answerFor(user) {
       terms: [{ term: 'тест', definition: 'проверка' }],
     };
   }
-  const text = answer ? '```json\n' + JSON.stringify(answer) + '\n```' : 'Готов';
+  let text = answer ? '```json\n' + JSON.stringify(answer) + '\n```' : 'Готов';
+  // ошибки модели: кавычки без «\\», пропущенная функция, совсем не JSON
+  if (answer?.items) {
+    const names = answer.items.map((i) => i.name);
+    if (names.includes('always_broken')) text = 'Извините, вот пояснение: { items: [ сломано';
+    else {
+      if (names.includes('skip_once') && !globalThis.skipped) { globalThis.skipped = true; answer.items = answer.items.filter((i) => i.name !== 'skip_once'); }
+      for (const i of answer.items) if (i.name === 'quotes_bad') i.example = 'вызов send(@Q@hi@Q@) вернёт @Q@ok@Q@';
+      text = '```json\n' + JSON.stringify(answer).replaceAll('@Q@', '"') + '\n```';
+    }
+  }
   // отчитываемся о реалистичном расходе: ~480 токенов на одно пояснение
   const usage = { in: Math.round(user.length / 3), out: Math.round(text.length / 3) + (answer?.items?.length || 0) * 480 };
   return { text, usage };
@@ -571,6 +581,22 @@ try {
   assert.ok(!hbIds('const b = await Book.findByPk(id);', 'javascript', "import { Book } from './x.js';").includes('sq-find')); // без признаков Sequelize — не подсказываем
   assert.deepEqual(hbIds('@router.post("/x")\nasync def create(body: OrderIn, db = Depends(get_db)):\n    raise HTTPException(status_code=404)', 'python', 'from fastapi import APIRouter').slice(0, 5), ['py-deco', 'fa-route', 'py-async', 'fa-depends', 'py-raise']);
   step('справочник: Express, Sequelize, FastAPI, основы JS и Python — по коду функции, строки не считаются');
+
+  // испорченные ответы модели: кавычки без экранирования чинятся, пропущенная функция спрашивается ещё раз,
+  // совсем сломанный ответ не мешает остальным функциям пачки
+  const bj = path.join(tmp, 'broken_json');
+  fs.mkdirSync(bj, { recursive: true });
+  fs.writeFileSync(path.join(bj, 'tools.py'), 'def quotes_bad(x):\n    return send("hi")\n\n\ndef skip_once(x):\n    return x\n\n\ndef always_broken(x):\n    return 1\n\n\ndef normal(x):\n    return 2\n');
+  const sbj = await core.createSession(bj);
+  const rbj = await (await core.startExplain(sbj.id, { kind: 'all' })).promise;
+  const vbj = await core.view(sbj.id);
+  const sOf = (n) => vbj.items.find((i) => i.name === n).status;
+  assert.deepEqual(['quotes_bad', 'skip_once', 'always_broken', 'normal'].map(sOf), ['fresh', 'fresh', 'none', 'fresh'], rbj.log.join('\n'));
+  assert.equal(vbj.expl['tools.py::quotes_bad'].example, 'вызов send("hi") вернёт "ok"');
+  assert.equal(rbj.errors, 1);
+  if (process.env.SHOWLOG) console.log(rbj.log.join('\n'));
+  core.deleteSession(sbj.id);
+  step('испорченный JSON от модели: кавычки починены, пропущенная функция переспрошена, сломанная не мешает остальным');
 
   // 10. обновление: изменённая, новая и удалённая функции
   const copy = path.join(tmp, 'py-copy');
